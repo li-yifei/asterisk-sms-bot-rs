@@ -9,7 +9,7 @@ use teloxide::types::Message;
 use teloxide::types::ParseMode;
 use teloxide::utils::command::BotCommands;
 use tokio::fs::File;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
 use tokio::sync::mpsc::channel;
 
 #[derive(Deserialize)]
@@ -127,7 +127,7 @@ async fn tail_handler(bot: Bot, message: Message, command: Command) -> ResponseR
         // Read the last N lines from history_path
         match read_last_n_lines(&config.sms.history_path, n).await {
             Ok(lines) => {
-                let lines_vec: Vec<&str> = lines.split('\n').collect();
+                let lines_vec: Vec<&str> = lines.lines().collect();
                 for chunk in lines_vec.chunks(50) {
                     let chunk_str = chunk.join("\n");
                     let sent = bot
@@ -159,51 +159,47 @@ async fn read_last_n_lines<P: AsRef<Path>>(
     filename: P,
     n: usize,
 ) -> Result<String, std::io::Error> {
-    let file = File::open(filename).await?;
-    // Start of Selection
-    use tokio::io::AsyncReadExt;
-    use tokio::io::{AsyncSeekExt, BufReader};
+    read_tail(File::open(filename).await?, n).await
+}
 
-    let mut reader = BufReader::new(file);
-    let mut pos = reader.seek(std::io::SeekFrom::End(0)).await?;
-    let mut buffer = Vec::new();
+async fn read_tail<R: AsyncRead + AsyncSeek + Unpin>(
+    mut reader: R,
+    n: usize,
+) -> std::io::Result<String> {
+    if n == 0 {
+        return Ok(String::new());
+    }
+    let end = reader.seek(std::io::SeekFrom::End(0)).await?;
+    let mut pos = end;
+    let mut remaining = n;
+    let mut block = [0; 1024];
 
-    let mut line_count = 0;
-    let mut start_pos = pos;
-
-    // Find the (n+1)th line eliminator from the end
-    while line_count <= n && pos > 0 {
-        let mut buffer = [0; 1024];
-        let chunk_pos = pos.saturating_sub(1024);
-        reader.seek(std::io::SeekFrom::Start(chunk_pos)).await?;
-        let bytes_read = reader.read(&mut buffer).await?;
-
-        for (i, &byte) in buffer[..bytes_read].iter().rev().enumerate() {
-            if byte == b'\n' {
-                line_count += 1;
-                if line_count == n + 1 {
-                    start_pos = chunk_pos + bytes_read as u64 - i as u64;
-                    break;
+    // Only scan the unvisited bytes. A final newline terminates the last
+    // record and must not count as a separate, empty record.
+    'scan: while pos > 0 {
+        let len = pos.min(block.len() as u64) as usize;
+        pos -= len as u64;
+        reader.seek(std::io::SeekFrom::Start(pos)).await?;
+        reader.read_exact(&mut block[..len]).await?;
+        for i in (0..len).rev() {
+            let after = pos + i as u64 + 1;
+            if block[i] == b'\n' && after != end {
+                remaining -= 1;
+                if remaining == 0 {
+                    pos = after;
+                    break 'scan;
                 }
             }
         }
-
-        pos = chunk_pos;
-        if line_count == n + 1 {
-            break;
-        }
     }
 
-    // If we haven't found n+1 lines, start from the beginning
-    if line_count <= n {
-        start_pos = 0;
-    }
-
-    // Read from start_pos to the end
-    reader.seek(std::io::SeekFrom::Start(start_pos)).await?;
-    reader.read_to_end(&mut buffer).await?;
-
-    Ok(escape_markdown(&String::from_utf8_lossy(&buffer)))
+    reader.seek(std::io::SeekFrom::Start(pos)).await?;
+    let mut bytes = Vec::new();
+    reader.take(end - pos).read_to_end(&mut bytes).await?;
+    // Telegram MarkdownV2 preformatted blocks only escape these two characters.
+    Ok(String::from_utf8_lossy(&bytes)
+        .replace('\\', "\\\\")
+        .replace('`', "\\`"))
 }
 
 fn escape_markdown(contents: &str) -> String {
@@ -241,4 +237,52 @@ fn highlight_sms_codes(contents: &str) -> String {
         format!("`{}`", &caps[0])
     })
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_tail;
+    use std::io::Cursor;
+
+    #[tokio::test]
+    async fn tail_handles_empty_files_and_final_newlines() {
+        for (input, count, expected) in [
+            ("", 3, ""),
+            ("a\nb", 0, ""),
+            ("a\nb", 1, "b"),
+            ("a\nb\n", 1, "b\n"),
+            ("a\n\nb\n", 2, "\nb\n"),
+            ("a\nb", usize::MAX, "a\nb"),
+        ] {
+            assert_eq!(
+                read_tail(Cursor::new(input), count).await.unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tail_scans_partial_blocks_without_recounting_newlines() {
+        // The penultimate delimiter sits inside the first 1 KiB and the
+        // final 1 KiB. A full block read on the second pass would count it twice.
+        let expected = format!("{}\nlast_line_xxxxx\n", "雪".repeat(338));
+        let input = format!("omit\n{expected}");
+        assert_eq!(read_tail(Cursor::new(input), 2).await.unwrap(), expected);
+
+        let last = format!("{}\n", "雪".repeat(341));
+        let input = format!("omit\nkeep\n{last}");
+        assert_eq!(
+            read_tail(Cursor::new(input), 2).await.unwrap(),
+            format!("keep\n{last}")
+        );
+    }
+
+    #[tokio::test]
+    async fn tail_preserves_punctuation_inside_code_blocks() {
+        let input = "first\r\n[example.org] foo_bar `quoted` \\path\r\n";
+        assert_eq!(
+            read_tail(Cursor::new(input), 1).await.unwrap(),
+            "[example.org] foo_bar \\`quoted\\` \\\\path\r\n"
+        );
+    }
 }
